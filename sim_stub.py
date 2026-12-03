@@ -12,12 +12,14 @@ import random
 
 STEP_MIN = 10            # minutes per time step
 START_MIN = 18 * 60      # 18:00
-N_STEPS = 19             # 18:00 to 21:00
+MAX_DURATION_HOURS = 3.0
+N_STEPS = int(MAX_DURATION_HOURS * 60 / STEP_MIN)
 MONTHLY_CAP = 2          # most pauses one household can be asked for in a month
 # Calibrated to published figures (see SOURCES): a two-wheeler swap pack is ~1 to 1.5 kWh and a kiosk holds
 # 12 to 15 packs (NITI Aayog), so a station of ~4 kiosks holds ~60 packs = ~75 kWh. Keeping half in reserve for
 # riders and discharging over ~1.5 h gives roughly 20 to 35 kW per station. These are assumptions, not measurements.
 STATION_CAPACITY_KW = [35, 25, 20, 30]
+STATION_ENERGY_HOURS = 1.5  # assumed usable battery energy at full station output
 # Typical flexible loads (kW) a household or shop could pause. Appliance ratings are typical values (assumed).
 PAUSE_KW = {"home": ([0.5, 0.75, 1.0, 1.5], [3, 4, 2, 1]),   # iron/washer, 1 HP water pump, heater, AC
             "shop": ([0.3, 0.5, 1.5], [4, 3, 1])}             # signboard, display lights, AC
@@ -44,12 +46,41 @@ def _hhmm(minutes):
     return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
-def _curve(peak_kw):
-    """Shortfall over the evening: builds after sunset, peaks near 19:00."""
-    return [round(peak_kw * math.exp(-(((i - 6) / 3.5) ** 2)), 1) for i in range(N_STEPS)]
+def _step_count(duration_hours):
+    return max(1, min(N_STEPS, round(float(duration_hours) * 60 / STEP_MIN)))
 
 
-def build_neighbourhood(seed=0, n_households=1000, battery_availability=0.6, peak_shortfall_kw=110):
+def _curve(peak_kw, duration_hours=MAX_DURATION_HOURS):
+    """A smooth evening shortfall profile lasting the requested number of hours."""
+    steps = _step_count(duration_hours)
+    if peak_kw <= 0:
+        return [0.0] * steps
+
+    peak_i = min(steps - 1, round((steps - 1) / 3))
+    values = []
+    for i in range(steps):
+        if steps == 1:
+            shape = 1.0
+        elif i <= peak_i:
+            rise = max(1, peak_i)
+            shape = math.sin(math.pi * i / (2 * rise))
+        else:
+            fall = max(1, steps - 1 - peak_i)
+            shape = math.cos(math.pi * (i - peak_i) / (2 * fall))
+        values.append(round(peak_kw * max(0.0, shape), 1))
+    return values
+
+
+def _battery_power_limit(state):
+    """Limit station output by availability and the assumed 90-minute energy reserve."""
+    available_kw = sum(s["available_kw"] for s in state["stations"])
+    duration = max(float(state.get("shortage_duration_hours", MAX_DURATION_HOURS)), 0.01)
+    energy_limited_kw = available_kw * min(1.0, STATION_ENERGY_HOURS / duration)
+    return round(energy_limited_kw, 1)
+
+
+def build_neighbourhood(seed=0, n_households=1000, battery_availability=0.6, peak_shortfall_kw=110,
+                        shortage_duration_hours=MAX_DURATION_HOURS):
     """Stations, households and tonight's shortfall curve. All values are fake."""
     rng = random.Random(seed)
     geo = random.Random(seed + 99)  # separate generator so map positions never change the other data
@@ -80,7 +111,8 @@ def build_neighbourhood(seed=0, n_households=1000, battery_availability=0.6, pea
         "day": 0,
         "stations": stations,
         "households": households,
-        "shortfall_kw": _curve(peak_shortfall_kw),
+        "shortage_duration_hours": float(shortage_duration_hours),
+        "shortfall_kw": _curve(peak_shortfall_kw, shortage_duration_hours),
     }
 
 
@@ -109,7 +141,7 @@ def _pick(state, mode, need_kw):
 def run_evening(state, mode="fair"):
     """Batteries first, then households. Updates pause counts inside state."""
     shortfall = state["shortfall_kw"]
-    battery_total = sum(s["available_kw"] for s in state["stations"])
+    battery_total = _battery_power_limit(state)
     battery = [min(s, battery_total) for s in shortfall]
     remaining = [round(s - b, 1) for s, b in zip(shortfall, battery)]
 
@@ -131,7 +163,7 @@ def run_evening(state, mode="fair"):
         "mode": mode,
         "day": state["day"],
         "step_min": STEP_MIN,
-        "times": [START_MIN + i * STEP_MIN for i in range(N_STEPS)],
+        "times": [START_MIN + i * STEP_MIN for i in range(len(shortfall))],
         "shortfall_kw": shortfall,
         "battery_kw": battery,
         "household_kw": household,
@@ -158,15 +190,17 @@ def _gini(values):
     return (2 * weighted) / (n * total) - (n + 1) / n
 
 
-def run_30_days(mode="fair", seed=0, n_households=1000, battery_availability=0.6, peak_shortfall_kw=110):
+def run_30_days(mode="fair", seed=0, n_households=1000, battery_availability=0.6, peak_shortfall_kw=110,
+                shortage_duration_hours=MAX_DURATION_HOURS):
     """Run 30 evenings with varying shortfalls and report the fairness numbers."""
     rng = random.Random(seed + 1)
-    state = build_neighbourhood(seed, n_households, battery_availability, peak_shortfall_kw)
+    state = build_neighbourhood(seed, n_households, battery_availability, peak_shortfall_kw,
+                                shortage_duration_hours)
     days = []
     for day in range(30):
         state["day"] = day
         peak = round(peak_shortfall_kw * rng.uniform(0.4, 1.1), 1)
-        state["shortfall_kw"] = _curve(peak)
+        state["shortfall_kw"] = _curve(peak, shortage_duration_hours)
         r = run_evening(state, mode)
         days.append({
             "day": day + 1,
@@ -244,7 +278,7 @@ def run_evening_live(state, response_rate=0.8, replace=True, seed=None):
     Updates pause counts in state for homes that said yes."""
     rng = random.Random((state["seed"] * 1000 + state["day"] if seed is None else seed) + 31)
     shortfall = state["shortfall_kw"]
-    total_batt = sum(s["available_kw"] for s in state["stations"])
+    total_batt = _battery_power_limit(state)
     battery = [min(x, total_batt) for x in shortfall]
     need = [round(x - b, 1) for x, b in zip(shortfall, battery)]
     queue = _queue(state, rng)
@@ -278,10 +312,11 @@ def run_evening_live(state, response_rate=0.8, replace=True, seed=None):
                        "message": "No answer in time" + ("; asking the next fair home" if replace else "")})
         return None
 
-    delivered = [0.0] * N_STEPS
+    n_steps = len(shortfall)
+    delivered = [0.0] * n_steps
     if replace:
         active, failed_last = [], False
-        for i in range(N_STEPS):
+        for i in range(n_steps):
             for hp in [x for x in active if x["end"] <= t(i)]:
                 active.remove(hp)
                 stats["handoffs"] += 1
@@ -295,7 +330,7 @@ def run_evening_live(state, response_rate=0.8, replace=True, seed=None):
             cur = sum(x["delivered_kw"] for x in active)
             while cur < need[i] - 1e-9 and queue:
                 h = queue.pop(0)
-                rec = ask(h, i, min(i + RELAY_STEPS, N_STEPS), failed_last)
+                rec = ask(h, i, min(i + RELAY_STEPS, n_steps), failed_last)
                 failed_last = rec is None
                 if rec:
                     active.append(rec)
@@ -314,7 +349,7 @@ def run_evening_live(state, response_rate=0.8, replace=True, seed=None):
                 if rec:
                     active.append(rec)
             cur = sum(x["delivered_kw"] for x in active)
-            for i in range(N_STEPS):
+            for i in range(n_steps):
                 delivered[i] = round(min(cur, need[i]), 1) if need[i] > 0 else 0.0
 
     for hp in helpers:
@@ -322,21 +357,24 @@ def run_evening_live(state, response_rate=0.8, replace=True, seed=None):
     events.sort(key=lambda e: e["time"])
     return {
         "response_rate": response_rate, "replace": replace, "day": state["day"], "step_min": STEP_MIN,
-        "times": [t(i) for i in range(N_STEPS)], "shortfall_kw": shortfall, "battery_kw": battery,
+        "times": [t(i) for i in range(n_steps)], "shortfall_kw": shortfall, "battery_kw": battery,
         "household_kw": delivered, "unserved_kw": [round(n - d, 1) for n, d in zip(need, delivered)],
         "helpers": helpers, "events": events, "stats": stats,
     }
 
 
 def run_30_days_live(response_rate=0.8, replace=True, seed=0, n_households=1000, battery_availability=0.6,
-                     peak_shortfall_kw=110):
+                     peak_shortfall_kw=110, shortage_duration_hours=MAX_DURATION_HOURS):
     """30 evenings with the live loop. Returns how many nights still had a gap."""
     rng = random.Random(seed + 1)
-    state = build_neighbourhood(seed, n_households, battery_availability, peak_shortfall_kw)
+    state = build_neighbourhood(seed, n_households, battery_availability, peak_shortfall_kw,
+                                shortage_duration_hours)
     gap_nights, unserved_kwh, no_replies = 0, 0.0, 0
     for day in range(30):
         state["day"] = day
-        state["shortfall_kw"] = _curve(round(peak_shortfall_kw * rng.uniform(0.4, 1.1), 1))
+        state["shortfall_kw"] = _curve(
+            round(peak_shortfall_kw * rng.uniform(0.4, 1.1), 1), shortage_duration_hours
+        )
         r = run_evening_live(state, response_rate, replace)
         u = sum(r["unserved_kw"]) * STEP_MIN / 60
         gap_nights += 1 if u > 0.05 else 0

@@ -14,11 +14,19 @@ import sim_stub as sim  # swap for the real module once A and B finish
 import weather
 
 GREEN, AMBER, RED, BLUE, PURPLE, GREY = "#1B7A5A", "#F2B134", "#D9534F", "#2F6FDE", "#7B4FD6", "#9AA8A0"
-TIME_AXIS = alt.Axis(
-    values=list(range(1080, 1261, 30)),
-    labelExpr="floor(datum.value / 60) + ':' + (datum.value % 60 < 10 ? '0' : '') + (datum.value % 60)",
-    title="Time (evening)",
-)
+
+
+def time_axis(times):
+    start = times[0]
+    end = times[-1] + sim.STEP_MIN
+    values = list(range(start, end + 1, 30))
+    if values[-1] != end:
+        values.append(end)
+    return alt.Axis(
+        values=values,
+        labelExpr="floor(datum.value / 60) + ':' + (datum.value % 60 < 10 ? '0' : '') + (datum.value % 60)",
+        title="Time (evening)",
+    )
 
 st.set_page_config(page_title="Grid-Saathi", page_icon="⚡", layout="wide")
 
@@ -82,18 +90,19 @@ def kpi(col, cls, label, value, sub=""):
 
 
 @st.cache_data(show_spinner=False)
-def tonight(mode, seed, n_households, availability, peak):
+def tonight(mode, seed, n_households, availability, peak, duration):
     state = sim.build_neighbourhood(
-        seed, n_households=n_households, battery_availability=availability, peak_shortfall_kw=peak
+        seed, n_households=n_households, battery_availability=availability, peak_shortfall_kw=peak,
+        shortage_duration_hours=duration,
     )
     return sim.run_evening(state, mode)
 
 
 @st.cache_data(show_spinner=False)
-def month(mode, seed, n_households, availability, peak):
+def month(mode, seed, n_households, availability, peak, duration):
     return sim.run_30_days(
         mode, seed=seed, n_households=n_households,
-        battery_availability=availability, peak_shortfall_kw=peak,
+        battery_availability=availability, peak_shortfall_kw=peak, shortage_duration_hours=duration,
     )
 
 
@@ -101,8 +110,11 @@ def month(mode, seed, n_households, availability, peak):
 with st.sidebar:
     st.markdown("### ⚡ Grid-Saathi controls")
     with st.form("controls"):
-        availability = st.slider("Battery availability (%)", 0, 100, 60, 5)
-        peak = st.slider("Peak shortfall (kW)", 20, 300, 110, 10)
+        demand = st.slider("Electricity demand (kW)", 0, 2000, 1000, 25)
+        solar = st.slider("Solar generation (kW)", 0, 1000, 275, 25)
+        grid_supply = st.slider("Grid supply (kW)", 0, 1000, 75, 25)
+        availability = st.slider("Battery availability (%)", 0, 100, 20, 5)
+        duration = st.slider("Shortage duration (hours)", 0.5, 3.0, 1.5, 0.5)
         n_homes = st.slider("Households on this feeder", 200, 2000, 1000, 100)
         seed = st.number_input("Random seed", 0, 999, 0)
         live = st.checkbox("Use live weather for tonight (Open-Meteo)")
@@ -113,10 +125,16 @@ with st.sidebar:
         "assumed to exist. Currently running on stub code (sim_stub.py)."
     )
 
+base_peak = max(0.0, float(demand - solar - grid_supply))
 weather_note = None
 if live:
-    peak, weather_note = weather.tonight_peak(city, peak)
-params = dict(seed=int(seed), n_households=int(n_homes), availability=availability / 100, peak=float(peak))
+    peak, weather_note = weather.tonight_peak(city, base_peak)
+else:
+    peak = base_peak
+params = dict(seed=int(seed), n_households=int(n_homes), availability=availability / 100,
+              peak=float(peak), duration=float(duration))
+with st.sidebar:
+    st.caption(f"Net shortfall from demand, solar and grid supply: {peak:.0f} kW.")
 
 fair = tonight("fair", **params)
 step = fair["step_min"]
@@ -135,7 +153,7 @@ st.markdown(f"""
   <span class="chip">Simulated data</span>
   <span class="chip">{n_homes} households</span>
   <span class="chip">Batteries {availability}% available</span>
-  <span class="chip">{'Live weather: ' + city if live else 'Manual shortfall'}</span>
+  <span class="chip">{'Live weather: ' + city if live else 'Net shortfall ' + str(round(peak)) + ' kW'}</span>
 </div>
 """, unsafe_allow_html=True)
 if weather_note:
@@ -164,7 +182,8 @@ kpi(k3, "k-amber", "Homes and shops asked", len(fair["asked"]), "to pause for 15
 kpi(k4, "k-red", "Still unserved", f"{kwh(fair['unserved_kw']):.0f} kWh", "gap left after both")
 
 # ---------------------------------------------------------------- tonight chart
-section("s-green", "🔋 Tonight: how the gap gets closed", "18:00 to 21:00")
+section("s-green", "🔋 Tonight: how the gap gets closed",
+        f"{hhmm(fair['times'][0])} to {hhmm(fair['times'][-1] + step)}")
 with st.container(border=True):
     layers = ["From batteries", "From paused homes", "Still short"]
     df = pd.DataFrame({
@@ -179,7 +198,8 @@ with st.container(border=True):
         alt.Chart(long)
         .mark_area(opacity=0.92)
         .encode(
-            x=alt.X("minute:Q", axis=TIME_AXIS, scale=alt.Scale(domain=[1080, 1260])),
+            x=alt.X("minute:Q", axis=time_axis(fair["times"]),
+                    scale=alt.Scale(domain=[fair["times"][0], fair["times"][-1] + step])),
             y=alt.Y("kW:Q", stack="zero", title="Shortfall (kW)"),
             color=alt.Color(
                 "source:N",
@@ -200,9 +220,9 @@ def rgb(hex_):
 
 
 @st.cache_data(show_spinner=False)
-def neighbourhood(seed, n_households, availability, peak):
+def neighbourhood(seed, n_households, availability, peak, duration):
     return sim.build_neighbourhood(seed, n_households=n_households, battery_availability=availability,
-                                   peak_shortfall_kw=peak)
+                                   peak_shortfall_kw=peak, shortage_duration_hours=duration)
 
 
 def view():
@@ -375,17 +395,18 @@ with st.container(border=True):
 
 # ---------------------------------------------------------------- gap nights vs batteries
 @st.cache_data(show_spinner=False)
-def gap_curve(seed, n_households, peak):
+def gap_curve(seed, n_households, peak, duration):
     out = []
     for av in range(0, 101, 10):
         r = sim.run_30_days("fair", seed=seed, n_households=n_households,
-                            battery_availability=av / 100, peak_shortfall_kw=peak)
+                            battery_availability=av / 100, peak_shortfall_kw=peak,
+                            shortage_duration_hours=duration)
         out.append({"Battery availability (%)": av, "Nights with a gap": r["metrics"]["nights_with_gap_left"]})
     return pd.DataFrame(out)
 
 
 section("s-amber", "🔋 How many batteries do we need?", "the honest trade-off of fair rules")
-gc = gap_curve(params["seed"], params["n_households"], params["peak"])
+gc = gap_curve(params["seed"], params["n_households"], params["peak"], params["duration"])
 with st.container(border=True):
     ok = gc[gc["Nights with a gap"] == 0]
     if len(ok):
@@ -404,19 +425,20 @@ with st.container(border=True):
 
 # ---------------------------------------------------------------- confirm and replace
 @st.cache_data(show_spinner=False)
-def live_night(seed, n_households, availability, peak, rate, replace):
+def live_night(seed, n_households, availability, peak, rate, replace, duration):
     state = sim.build_neighbourhood(seed, n_households=n_households, battery_availability=availability,
-                                    peak_shortfall_kw=peak)
+                                    peak_shortfall_kw=peak, shortage_duration_hours=duration)
     return sim.run_evening_live(state, rate, replace)
 
 
 @st.cache_data(show_spinner=False)
-def live_curve(seed, n_households, availability, peak):
+def live_curve(seed, n_households, availability, peak, duration):
     rows = []
     for rate in range(50, 101, 10):
         for replace in (True, False):
             r = sim.run_30_days_live(rate / 100, replace, seed=seed, n_households=n_households,
-                                     battery_availability=availability, peak_shortfall_kw=peak)
+                                     battery_availability=availability, peak_shortfall_kw=peak,
+                                     shortage_duration_hours=duration)
             rows.append({"Share of homes that reply (%)": rate, "Nights with a gap": r["nights_with_gap_left"],
                          "Plan": "With confirm-and-replace" if replace else "Ask once and hope"})
     return pd.DataFrame(rows)
@@ -424,8 +446,10 @@ def live_curve(seed, n_households, availability, peak):
 
 section("s-red", "🔁 Confirm, replace and hand off", "what happens when people do not reply")
 rate = st.slider("Share of homes that reply YES when asked (%)", 30, 100, 70, 5) / 100
-lv = live_night(params["seed"], params["n_households"], params["availability"], params["peak"], rate, True)
-nl = live_night(params["seed"], params["n_households"], params["availability"], params["peak"], rate, False)
+lv = live_night(params["seed"], params["n_households"], params["availability"], params["peak"], rate, True,
+                params["duration"])
+nl = live_night(params["seed"], params["n_households"], params["availability"], params["peak"], rate, False,
+                params["duration"])
 ls = lv["stats"]
 c1, c2, c3, c4 = st.columns(4)
 kpi(c1, "k-blue", "Homes asked", ls["asked"], f"{ls['replied']} said yes")
@@ -445,7 +469,8 @@ with st.container(border=True):
         gantt = (
             alt.Chart(hp).mark_bar(height=4)
             .encode(
-                x=alt.X("start:Q", axis=TIME_AXIS, scale=alt.Scale(domain=[1080, 1260])), x2="end:Q",
+                x=alt.X("start:Q", axis=time_axis(lv["times"]),
+                        scale=alt.Scale(domain=[lv["times"][0], lv["times"][-1] + step])), x2="end:Q",
                 y=alt.Y("id:N", sort=list(hp["id"]), axis=alt.Axis(labels=False, ticks=False, title="Homes, in the order they were asked")),
                 color=alt.Color("how:N", scale=alt.Scale(domain=["Smart plug (automatic)", "Replied YES to message or call"],
                                                          range=[BLUE, AMBER]), legend=alt.Legend(title=None, orient="top")),
@@ -460,7 +485,8 @@ with st.container(border=True):
 
 with st.container(border=True):
     st.markdown("**With the loop, the gap stays closed even when many homes do not reply**")
-    lc = live_curve(params["seed"], params["n_households"], params["availability"], params["peak"])
+    lc = live_curve(params["seed"], params["n_households"], params["availability"], params["peak"],
+                    params["duration"])
     loop_chart = (
         alt.Chart(lc).mark_line(point=True, strokeWidth=3)
         .encode(x=alt.X("Share of homes that reply (%):Q", scale=alt.Scale(domain=[50, 100])),
@@ -514,13 +540,14 @@ with st.expander("Where the numbers come from"):
         st.markdown(f"**{what}.** {fact} Source: [{who}]({url}).")
     st.markdown(
         "**Our own assumptions (not from a source):** 70% of homes opt in, 6% have a critical load, 15% have a smart plug, "
-        "appliance ratings, and a peak shortfall of 110 kW on a 1,000-home feeder (about 20% of its evening load, a stress case)."
+        "appliance ratings, and default feeder inputs of 1,000 kW demand, 275 kW solar and 75 kW grid supply."
     )
 
 # ---------------------------------------------------------------- assumptions
 with st.expander("What is simulated and what is assumed"):
     st.markdown(
         "- **Simulated:** all households, shops, stations, shortfall curves and the 30 evenings. Only the area (Kumaraswamy Layout) is real.\n"
+        "- **Battery assumption:** usable station energy supports about 1.5 hours at rated output; longer shortages lower sustained battery kW.\n"
         "- **Assumed to exist:** grid-export inverters at the swap stations, and access to the utility's feeder data and control APIs.\n"
         "- **Not built:** real SMS or calls (the log is a mock), real smart-plug control, any payment or reward for taking part.\n"
         "- **Real input:** Open-Meteo weather, only when the live option is on.\n"
