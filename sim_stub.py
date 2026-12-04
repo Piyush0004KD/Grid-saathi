@@ -1,14 +1,13 @@
-"""STUB versions of the three agreed functions, so the dashboard runs today.
+"""Seeded synthetic evening, map, and fairness-comparison profile used by app.py.
 
-Who replaces what:
-  A: build_neighbourhood and run_30_days (data, Open-Meteo, the 30-day loop)
-  B: run_evening and its picking rules (fair mode and naive mode)
-  D: draft_message (LLM, with these templates as the fallback)
-
-Keep the return shapes the same and app.py needs no changes.
+This illustrative profile is separate from the SQLite-backed household and appliance
+registry. The interval energy allocator and persistent Smart Plug workflow live in
+energy_manager.py, smart_plug_manager.py, and fairness_engine.py.
 """
 import math
 import random
+
+import message_writer
 
 STEP_MIN = 10            # minutes per time step
 START_MIN = 18 * 60      # 18:00
@@ -20,9 +19,9 @@ MONTHLY_CAP = 2          # most pauses one household can be asked for in a month
 # riders and discharging over ~1.5 h gives roughly 20 to 35 kW per station. These are assumptions, not measurements.
 STATION_CAPACITY_KW = [35, 25, 20, 30]
 STATION_ENERGY_HOURS = 1.5  # assumed usable battery energy at full station output
-# Typical flexible loads (kW) a household or shop could pause. Appliance ratings are typical values (assumed).
-PAUSE_KW = {"home": ([0.5, 0.75, 1.0, 1.5], [3, 4, 2, 1]),   # iron/washer, 1 HP water pump, heater, AC
-            "shop": ([0.3, 0.5, 1.5], [4, 3, 1])}             # signboard, display lights, AC
+# Synthetic flexible-load ratings and mix (assumptions, not household measurements).
+PAUSE_KW = {"home": ([0.5, 0.75, 1.0, 1.5], [3, 4, 2, 1]),
+            "shop": ([0.3, 0.5, 1.5], [4, 3, 1])}
 SOURCES = [
     ("Evening shortfall shape", "Karnataka demand peaks in the early evening just as solar output collapses; "
      "about 492 hours of unmet demand a year, mostly March and April.", "Down To Earth (resource adequacy assessment)",
@@ -80,31 +79,41 @@ def _battery_power_limit(state):
 
 
 def build_neighbourhood(seed=0, n_households=1000, battery_availability=0.6, peak_shortfall_kw=110,
-                        shortage_duration_hours=MAX_DURATION_HOURS):
+                        shortage_duration_hours=MAX_DURATION_HOURS, offline_station_ids=()):
     """Stations, households and tonight's shortfall curve. All values are fake."""
     rng = random.Random(seed)
     geo = random.Random(seed + 99)  # separate generator so map positions never change the other data
     stations = [
-        {"id": f"S{i + 1}", "capacity_kw": cap, "available_kw": round(cap * battery_availability),
+        {"id": f"S{i + 1}", "capacity_kw": cap,
+         "available_kw": 0 if f"S{i + 1}" in offline_station_ids else round(cap * battery_availability),
          "lat": CENTER[0] + STATION_OFFSETS[i][0], "lon": CENTER[1] + STATION_OFFSETS[i][1]}
         for i, cap in enumerate(STATION_CAPACITY_KW)
     ]
     households = []
     for i in range(n_households):
         kind = "shop" if rng.random() < 0.2 else "home"
+        building_type = "shop" if kind == "shop" else rng.choices(
+            ["apartment", "independent home"], [0.58, 0.42]
+        )[0]
+        load_type = "signboard lights" if kind == "shop" else "water pump"
+        row = geo.randint(-5, 5)
+        column = geo.randint(-6, 6)
         households.append({
             "id": f"H{i + 1:04d}",
             "kind": kind,
+            "building_type": building_type,
             "agreed": rng.random() < 0.7,          # opted in by phone
             "critical": rng.random() < 0.06,       # medical or other critical load
             "smart_plug": rng.random() < 0.15,     # Tier 1 (automatic)
-            "channel": rng.choice(["sms", "ivr"]),  # Tier 2 (asked by message or call)
-            "lang": rng.choice(["en", "hi"]),
+            "channel": rng.choices(["sms", "ivr"], [0.72, 0.28])[0],
+            "lang": rng.choices(["kn", "en", "hi"], [0.45, 0.35, 0.20])[0],
+            "load_type": load_type,
             "can_pause_kw": rng.choices(PAUSE_KW[kind][0], PAUSE_KW[kind][1])[0],
             "pauses_this_month": 0,
             "last_paused": -1,
-            "lat": CENTER[0] + geo.gauss(0, 0.0032),
-            "lon": CENTER[1] + geo.gauss(0, 0.0036),
+            # Premises cluster along a synthetic street/block grid with small parcel offsets.
+            "lat": CENTER[0] + row * 0.00072 + geo.uniform(-0.00016, 0.00016),
+            "lon": CENTER[1] + column * 0.00078 + geo.uniform(-0.00018, 0.00018),
         })
     return {
         "seed": seed,
@@ -150,7 +159,20 @@ def run_evening(state, mode="fair"):
     household = [round(min(r, chosen_kw), 1) for r in remaining]
     unserved = [round(r - h, 1) for r, h in zip(remaining, household)]
 
-    for h in chosen:
+    traces = []
+    for position, h in enumerate(chosen, start=1):
+        before_pauses = h["pauses_this_month"]
+        traces.append({
+            "household_id": h["id"],
+            "agreed": h["agreed"],
+            "critical": h["critical"],
+            "pauses_before": before_pauses,
+            "monthly_cap": MONTHLY_CAP,
+            "last_paused_day": h["last_paused"],
+            "selection_order": position,
+            "load_type": "signboard lights" if h["kind"] == "shop" else "water pump",
+            "pausable_kw": h["can_pause_kw"],
+        })
         h["pauses_this_month"] += 1
         h["last_paused"] = state["day"]
 
@@ -169,14 +191,16 @@ def run_evening(state, mode="fair"):
         "household_kw": household,
         "unserved_kw": unserved,
         "window": window,
+        "decision_trace": traces,
         "asked": [
             {
                 "id": h["id"], "kind": h["kind"], "kw": h["can_pause_kw"],
                 "channel": h["channel"], "lang": h["lang"], "smart_plug": h["smart_plug"],
                 "critical": h["critical"], "pauses": h["pauses_this_month"],
                 "lat": h["lat"], "lon": h["lon"],
+                "trace": traces[index],
             }
-            for h in chosen
+            for index, h in enumerate(chosen)
         ],
     }
 
@@ -228,23 +252,16 @@ def run_30_days(mode="fair", seed=0, n_households=1000, battery_availability=0.6
 
 
 def draft_message(household, window, lang=None):
-    """Template request message. D replaces this with the LLM version.
-    The Hindi text should be checked by a Hindi speaker before the demo."""
-    lang = lang or household["lang"]
-    start, end = _hhmm(window[0]), _hhmm(window[1])
-    shop = household["kind"] == "shop"
-    if household["smart_plug"]:
-        if lang == "hi":
-            return f"ग्रिड-साथी: आपका स्मार्ट प्लग {start} से {end} तक बंद किया गया है। रोकने के लिए STOP लिखें।"
-        return f"Grid-Saathi: your smart plug is paused from {start} to {end}. Reply STOP to opt out."
-    if lang == "hi":
-        load = "दुकान के साइनबोर्ड की लाइट" if shop else "पानी का पंप"
-        return (f"ग्रिड-साथी: मोहल्ले में बिजली कम पड़ रही है। कृपया {start} से {end} के बीच "
-                f"{load} बंद रखें। भाग न लेने के लिए STOP लिखें।")
-    load = "signboard lights" if shop else "water pump"
-    return (f"Grid-Saathi: the neighbourhood is short of power. Please pause your {load} "
-            f"between {start} and {end}. Reply STOP to opt out.")
+    """Use Gemini when configured, otherwise return the local cached template."""
+    return message_writer.draft_message(household, window, lang)
 
+
+def explain_decision(trace):
+    return message_writer.explain_trace(trace)
+
+
+def make_operator_briefing(facts):
+    return message_writer.operator_briefing(facts)
 
 # ------------------------------------------------------------------
 # Confirm-and-replace loop and relay handoff (B owns this in the real code)

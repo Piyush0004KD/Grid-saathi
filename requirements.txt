@@ -2,3 +2,5 @@ streamlit
 pandas
 altair
 pydeck
+pydantic>=2.7
+plotly>=5.18
